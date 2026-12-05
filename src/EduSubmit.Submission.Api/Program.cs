@@ -1,32 +1,44 @@
 using EduSubmit.Submission.Api.Data;
 using EduSubmit.Submission.Api.Endpoints;
+using EduSubmit.Submission.Api.GraphQL;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// OpenAPI mô tả các endpoint để công cụ kiểm thử có thể đọc được hợp đồng API.
+// Đăng ký OpenAPI cho REST API.
 builder.Services.AddOpenApi();
 
-// Connection string được lấy từ cấu hình, ưu tiên biến môi trường
-// ConnectionStrings__EduSubmit. Không ghi mật khẩu thật vào source code.
-var connectionString = builder.Configuration.GetConnectionString("EduSubmit");
+// Đọc Connection String từ biến môi trường.
+var connectionString =
+    builder.Configuration.GetConnectionString("EduSubmit");
+
 if (string.IsNullOrWhiteSpace(connectionString))
 {
     throw new InvalidOperationException(
         "Missing connection string 'EduSubmit'. Set environment variable ConnectionStrings__EduSubmit.");
 }
 
+// Đăng ký Entity Framework Core và SQL Server.
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlServer(connectionString));
 
+// Đăng ký GraphQL Server (Hot Chocolate).
+builder.Services
+    .AddGraphQLServer()
+    .AddQueryType<Query>()
+    .ModifyRequestOptions(options =>
+        options.IncludeExceptionDetails = builder.Environment.IsDevelopment());
+
+// Xây dựng ứng dụng.
 var app = builder.Build();
 
+// Cấu hình OpenAPI.
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
 
-// Liveness endpoint: xác nhận tiến trình API đang hoạt động.
+// Health Check.
 app.MapGet("/health", () => Results.Ok(new
 {
     service = "EduSubmit.Submission.Api",
@@ -34,21 +46,31 @@ app.MapGet("/health", () => Results.Ok(new
     timestamp = DateTimeOffset.UtcNow
 }));
 
+// REST API.
 app.MapAssignmentEndpoints();
 app.MapSubmissionEndpoints();
 
-// Chỉ tự áp dụng migration và seed dữ liệu khi chạy Development.
-// Migration đầu tiên phải được tạo bằng `dotnet ef migrations add InitialCreate`.
+// GraphQL API.
+app.MapGraphQL("/graphql");
+
+// Tự động Migration và Seed dữ liệu trong Development.
 if (app.Environment.IsDevelopment())
 {
-    var startupLogger = app.Services.GetRequiredService<ILoggerFactory>()
+    var startupLogger = app.Services
+        .GetRequiredService<ILoggerFactory>()
         .CreateLogger("EduSubmit.DatabaseStartup");
-    await InitializeDatabaseAsync(app.Services, startupLogger);
+
+    await InitializeDatabaseAsync(
+        app.Services,
+        startupLogger);
 }
 
 app.Run();
 
-static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger logger)
+// Khởi tạo Database.
+static async Task InitializeDatabaseAsync(
+    IServiceProvider services,
+    ILogger logger)
 {
     const int maxAttempts = 10;
 
@@ -56,11 +78,19 @@ static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger log
     {
         try
         {
-            await using var scope = services.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await using var scope =
+                services.CreateAsyncScope();
+
+            var db = scope.ServiceProvider
+                .GetRequiredService<AppDbContext>();
+
             await db.Database.MigrateAsync();
+
             await DbSeeder.SeedAsync(db);
-            logger.LogInformation("Database migration and sample data initialization completed.");
+
+            logger.LogInformation(
+                "Database migration and sample data initialization completed.");
+
             return;
         }
         catch (Exception exception)
@@ -75,10 +105,11 @@ static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger log
                 "Database initialization attempt {Attempt}/{MaxAttempts} failed. Retrying in 3 seconds.",
                 attempt,
                 maxAttempts);
+
             await Task.Delay(TimeSpan.FromSeconds(3));
         }
     }
 }
 
-// Giữ Program public để có thể dùng WebApplicationFactory trong các bài kiểm thử sau này.
+// Giữ Program public để phục vụ kiểm thử tích hợp sau này.
 public partial class Program { }

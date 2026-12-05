@@ -1,6 +1,12 @@
-# EduSubmit – Tuần 1 (Chương 2: RESTful API)
+# EduSubmit – Hệ thống nộp bài và chấm bài tự động
 
-Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API và SQL Server.
+Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API, SQL Server, SignalR và GraphQL (Hot Chocolate).
+
+## Tiến độ theo lộ trình môn học
+
+- **Tuần 1 – Chương 2 (RESTful API & SQL Server)**: Hoàn thành `EduSubmit.Submission.Api` với Minimal API, EF Core 10, SQL Server Docker, Migration, DbSeeder và các REST API nộp/tra cứu bài.
+- **Tuần 2 – Chương 3 (SignalR Real-time)**: Hoàn thành `EduSubmit.Notification.Service` (Hub `/hubs/submissions`, nhóm theo sinh viên, API thử nghiệm thông báo) và frontend React + TypeScript (`frontend/edusubmit-client`).
+- **Tuần 3 – Chương 4 (REST API & GraphQL)**: Tích hợp GraphQL bằng **Hot Chocolate 16.8.0** trực tiếp vào `EduSubmit.Submission.Api` tại endpoint `/graphql`, giữ nguyên toàn bộ REST API và bổ sung tài liệu so sánh REST và GraphQL ([docs/chuong-4-rest-va-graphql.md](docs/chuong-4-rest-va-graphql.md)).
 
 ## Phạm vi hoàn thành trong Tuần 1
 
@@ -9,13 +15,11 @@ Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 
 - Entity Framework Core 10 và Code First Migrations.
 - Các API nghiệp vụ tối thiểu của đề tài:
   - `GET /api/assignments`
-  - `POST /api/assignments/{id}/submissions`
-  - `GET /api/submissions/{id}`
+  - `POST /api/assignments/{assignmentId}/submissions`
+  - `GET /api/submissions/{submissionId}`
   - `GET /api/students/{studentId}/submissions`
 - Kiểm tra dữ liệu đầu vào, HTTP status code, logging cơ bản.
 - Có dữ liệu mẫu cho sinh viên và bài tập khi khởi động lần đầu.
-
-> Tuần 1 chưa triển khai RabbitMQ, Worker, SignalR, GraphQL, gRPC hoặc React. Các nội dung này được thực hiện ở những tuần/chương tiếp theo theo lộ trình học phần.
 
 ## 1. Yêu cầu môi trường
 
@@ -235,3 +239,91 @@ Nếu repository chưa có remote `origin`, thêm remote bằng URL repository c
 ```powershell
 git remote add origin https://github.com/OWNER/REPOSITORY.git
 ```
+
+---
+
+## 11. Tuần 2 – Chương 3: Thông báo thời gian thực bằng SignalR
+
+Đã triển khai song song với Submission API:
+
+- **Dịch vụ thông báo**: `src/EduSubmit.Notification.Service`
+  - SignalR Hub tại `/hubs/submissions`, chia nhóm kết nối theo `studentId`.
+  - Health check tại `/health`.
+  - Endpoint thử nghiệm gửi thông báo (Development): `POST /api/dev/notifications/students/{studentId}`.
+- **Frontend React + TypeScript**: `frontend/edusubmit-client` (mặc định chạy ở `http://localhost:5173`, kết nối Hub tại `http://localhost:5002/hubs/submissions` với cơ chế tự động kết nối lại).
+
+---
+
+## 12. Tuần 3 – Chương 4: REST API và GraphQL
+
+### 12.1. Mục tiêu Tuần 3
+
+- Tích hợp **GraphQL** trực tiếp vào `EduSubmit.Submission.Api` song song với các **REST API** hiện có mà không làm ảnh hưởng chức năng Tuần 1 và Tuần 2.
+- Triển khai các truy vấn GraphQL đọc dữ liệu thực tế từ SQL Server thông qua Entity Framework Core (`AsNoTracking()`, `async/await`, `CancellationToken`, projection tránh N+1 query).
+- Kiểm thử thực tế cả REST API và GraphQL, đối chiếu tính nhất quán dữ liệu và xây dựng tài liệu so sánh REST vs GraphQL.
+
+### 12.2. Công nghệ và Endpoint GraphQL
+
+- **Thư viện GraphQL**: **Hot Chocolate** (`HotChocolate.AspNetCore` phiên bản `16.8.0`).
+- **Mã nguồn**:
+  - Cấu hình đăng ký GraphQL Server và ánh xạ endpoint: `src/EduSubmit.Submission.Api/Program.cs`.
+  - Các resolver truy vấn và kiểu GraphQL (`AssignmentGraphQl`, `SubmissionGraphQl`): `src/EduSubmit.Submission.Api/GraphQL/Query.cs`.
+- **Địa chỉ GraphQL** (khi Submission API chạy tại `http://localhost:5001`):
+  - GraphQL endpoint & **Nitro IDE** (trên trình duyệt ở môi trường Development): `http://localhost:5001/graphql`
+  - Schema SDL: `http://localhost:5001/graphql?sdl`
+
+### 12.3. Danh sách các GraphQL Query đã triển khai
+
+| Query | Tham số | Kiểu trả về | Mô tả |
+|---|---|---|---|
+| `assignments` | Không | `[AssignmentGraphQl!]!` | Lấy danh sách bài tập, sắp xếp theo `id` tăng dần |
+| `assignmentById` | `id: Int!` | `AssignmentGraphQl` | Lấy chi tiết một bài tập theo ID (trả `null` nếu không tồn tại) |
+| `submissionById` | `id: Int!` | `SubmissionGraphQl` | Lấy chi tiết một bài nộp kèm `assignmentTitle` và `studentCode` (trả `null` nếu không tồn tại) |
+| `studentSubmissions` | `studentId: Int!` | `[SubmissionGraphQl!]!` | Lấy danh sách bài nộp của một sinh viên, sắp xếp theo `submittedAt` giảm dần |
+
+### 12.4. Hướng dẫn chạy và kiểm thử Tuần 3
+
+1. **Khởi động Docker Desktop và SQL Server** tại thư mục gốc `EduSubmit`:
+
+   ```powershell
+   docker compose up -d sqlserver
+   docker compose ps
+   Test-NetConnection -ComputerName localhost -Port 1433
+   ```
+
+2. **Thiết lập biến môi trường chuỗi kết nối và chạy Submission API** (thay placeholder bằng mật khẩu trong file `.env`):
+
+   ```powershell
+   $env:ConnectionStrings__EduSubmit = "Server=localhost,1433;Database=EduSubmitDb;User Id=sa;Password=THAY_BANG_MAT_KHAU_TRONG_FILE_ENV;TrustServerCertificate=True;Encrypt=False"
+   dotnet run --project .\src\EduSubmit.Submission.Api\EduSubmit.Submission.Api.csproj
+   ```
+
+3. **Chạy kiểm thử tự động REST API + GraphQL** ở một cửa sổ PowerShell khác:
+
+   ```powershell
+   pwsh -NoProfile -File .\tests\GraphQLSmokeTest.ps1
+   ```
+
+4. **Kiểm thử thủ công**:
+   - Mở trình duyệt tới `http://localhost:5001/graphql` (Nitro IDE) để duyệt Schema và chạy truy vấn trực tiếp.
+   - Hoặc mở `tests/graphql-requests.http` trong VS Code (REST Client) để gửi lần lượt các truy vấn GraphQL mẫu.
+
+Ví dụ truy vấn GraphQL mẫu:
+
+```graphql
+query {
+  assignments {
+    id
+    title
+    description
+    dueDate
+    createdAt
+  }
+}
+```
+
+### 12.5. Tài liệu so sánh REST API và GraphQL
+
+Xem phân tích chi tiết (khái niệm, bảng so sánh, ví dụ thực tế trên EduSubmit, đánh giá lựa chọn kiến trúc và kết quả kiểm thử) tại:
+
+- [Chương 4 – REST API và GraphQL trong hệ thống EduSubmit](docs/chuong-4-rest-va-graphql.md)

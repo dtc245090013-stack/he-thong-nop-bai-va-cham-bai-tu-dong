@@ -1,0 +1,60 @@
+@baseUrl = http://localhost:5001
+
+### 1. Xem GraphQL Schema (SDL)
+GET {{baseUrl}}/graphql?sdl
+
+### 2. Test A - Lấy danh sách bài tập (đầy đủ trường)
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { assignments { id title description dueDate createdAt } }"
+}
+
+### 3. Test A (chọn lọc trường - tránh over-fetching)
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { assignments { id title } }"
+}
+
+### 4. Test B - Lấy chi tiết bài tập theo ID
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { assignmentById(id: 1) { id title description dueDate createdAt } }"
+}
+
+### 5. Test B (ID không tồn tại - trả về null)
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { assignmentById(id: 9999) { id title } }"
+}
+
+### 6. Test C - Lấy chi tiết bài nộp theo ID
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { submissionById(id: 1) { id assignmentId assignmentTitle studentId studentCode repositoryUrl submittedAt status score feedback } }"
+}
+
+### 7. Test D - Lấy danh sách bài nộp của sinh viên (sắp xếp mới nhất trước)
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { studentSubmissions(studentId: 1) { id assignmentId assignmentTitle studentId studentCode repositoryUrl submittedAt status score feedback } }"
+}
+
+### 8. Truy vấn gộp nhiều tài nguyên trong 1 request (tránh under-fetching)
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{
+  "query": "query { assignments { id title } studentSubmissions(studentId: 1) { id assignmentTitle status submittedAt } }"
+}
