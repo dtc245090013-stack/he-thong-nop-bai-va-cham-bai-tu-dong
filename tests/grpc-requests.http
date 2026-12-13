@@ -1,0 +1,22 @@
+@baseUrl = http://localhost:5001
+
+### 1. Kiểm tra sẵn sàng chấm bài cho bài nộp hợp lệ (thay 1 bằng submissionId thật trong SQL Server)
+GET {{baseUrl}}/api/submissions/1/grading-readiness
+
+### 2. Kiểm tra bài nộp không tồn tại -> kỳ vọng HTTP 404 Not Found
+GET {{baseUrl}}/api/submissions/999999/grading-readiness
+
+### 3. Kiểm tra ID không hợp lệ (= 0) -> kỳ vọng HTTP 400 Bad Request
+GET {{baseUrl}}/api/submissions/0/grading-readiness
+
+### 4. Kiểm tra ID không hợp lệ (số âm) -> kỳ vọng HTTP 400 Bad Request
+GET {{baseUrl}}/api/submissions/-1/grading-readiness
+
+### 5. Tạo bài nộp dùng HTTP (không phải HTTPS) để kiểm thử trạng thái NOT_READY
+POST {{baseUrl}}/api/assignments/1/submissions
+Content-Type: application/json
+
+{
+  "studentCode": "SV001",
+  "repositoryUrl": "http://github.com/example/edusubmit-http-not-ready"
+}

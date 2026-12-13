@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package edusubmit.grading.v1;
+
+option csharp_namespace = "EduSubmit.Grading.Contracts";
+
+import "google/protobuf/timestamp.proto";
+
+// Dịch vụ kiểm tra mức độ sẵn sàng chấm bài của một bài nộp (Tuần 4 - Chương 5: gRPC).
+// Phạm vi chỉ xác thực điều kiện đầu vào trước khi chuyển sang quy trình chấm bài tự động.
+service GradingReadiness {
+  // Unary RPC kiểm tra một bài nộp có đủ điều kiện chuyển sang bước chấm hay không.
+  rpc CheckSubmissionReadiness (CheckSubmissionReadinessRequest) returns (CheckSubmissionReadinessResponse);
+}
+
+message CheckSubmissionReadinessRequest {
+  int32 submission_id = 1;
+  int32 assignment_id = 2;
+  string student_code = 3;
+  string repository_url = 4;
+}
+
+message CheckSubmissionReadinessResponse {
+  bool is_ready = 1;
+  string status = 2;
+  string message = 3;
+  google.protobuf.Timestamp checked_at_utc = 4;
+  repeated string passed_checks = 5;
+  repeated string failed_checks = 6;
+}

@@ -1,3 +1,4 @@
+using EduSubmit.Grading.Contracts;
 using EduSubmit.Submission.Api.Data;
 using EduSubmit.Submission.Api.Endpoints;
 using EduSubmit.Submission.Api.GraphQL;
@@ -28,6 +29,47 @@ builder.Services
     .AddQueryType<Query>()
     .ModifyRequestOptions(options =>
         options.IncludeExceptionDetails = builder.Environment.IsDevelopment());
+
+// Đọc địa chỉ Grading gRPC Service từ cấu hình (hoặc biến môi trường Grpc__GradingServiceUrl).
+var gradingServiceUrl =
+    builder.Configuration["Grpc:GradingServiceUrl"];
+
+if (string.IsNullOrWhiteSpace(gradingServiceUrl))
+{
+    if (builder.Environment.IsDevelopment())
+    {
+        gradingServiceUrl = "http://localhost:5003";
+    }
+    else
+    {
+        throw new InvalidOperationException(
+            "Missing gRPC setting 'Grpc:GradingServiceUrl'. Set environment variable Grpc__GradingServiceUrl.");
+    }
+}
+
+if (!Uri.TryCreate(gradingServiceUrl, UriKind.Absolute, out var gradingServiceUri)
+    || (gradingServiceUri.Scheme != Uri.UriSchemeHttp
+        && gradingServiceUri.Scheme != Uri.UriSchemeHttps))
+{
+    throw new InvalidOperationException(
+        $"Invalid gRPC URL '{gradingServiceUrl}' in 'Grpc:GradingServiceUrl'. Expected an absolute http:// or https:// URI.");
+}
+
+// Đăng ký gRPC Client qua Dependency Injection (tái sử dụng kết nối HTTP/2 nhờ HttpClientFactory).
+// Lưu ý: Địa chỉ http://localhost:5003 sử dụng HTTP/2 không TLS (h2c) cho phát triển local;
+// môi trường production cần sử dụng địa chỉ https:// với chứng chỉ TLS hợp lệ.
+builder.Services
+    .AddGrpcClient<GradingReadiness.GradingReadinessClient>(options =>
+    {
+        options.Address = gradingServiceUri;
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        EnableMultipleHttp2Connections = true,
+        PooledConnectionIdleTimeout = Timeout.InfiniteTimeSpan,
+        KeepAlivePingDelay = TimeSpan.FromSeconds(60),
+        KeepAlivePingTimeout = TimeSpan.FromSeconds(30)
+    });
 
 // Xây dựng ứng dụng.
 var app = builder.Build();

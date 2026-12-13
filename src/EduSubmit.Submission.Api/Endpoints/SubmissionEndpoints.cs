@@ -1,7 +1,9 @@
 
+using EduSubmit.Grading.Contracts;
 using EduSubmit.Submission.Api.Contracts;
 using EduSubmit.Submission.Api.Data;
 using EduSubmit.Submission.Api.Models;
+using Grpc.Core;
 using Microsoft.EntityFrameworkCore;
 using SubmissionEntity = EduSubmit.Submission.Api.Models.Submission;
 
@@ -25,6 +27,13 @@ public static class SubmissionEndpoints
             .WithName("GetSubmission")
             .WithTags("Submissions")
             .WithSummary("Tra cứu một bài nộp");
+
+        app.MapGet(
+                "/api/submissions/{submissionId:int}/grading-readiness",
+                CheckSubmissionGradingReadinessAsync)
+            .WithName("CheckSubmissionGradingReadiness")
+            .WithTags("Submissions")
+            .WithSummary("Kiểm tra mức độ sẵn sàng chấm bài của bài nộp qua gRPC");
 
         app.MapGet(
                 "/api/students/{studentId:int}/submissions",
@@ -137,6 +146,166 @@ public static class SubmissionEndpoints
                 submission,
                 submission.Assignment,
                 submission.Student));
+    }
+
+    private static async Task<IResult> CheckSubmissionGradingReadinessAsync(
+        int submissionId,
+        AppDbContext db,
+        GradingReadiness.GradingReadinessClient gradingClient,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        if (submissionId <= 0)
+        {
+            return Results.BadRequest(new
+            {
+                message = "SubmissionId phải là số nguyên dương lớn hơn 0."
+            });
+        }
+
+        var submission = await db.Submissions
+            .AsNoTracking()
+            .Where(x => x.Id == submissionId)
+            .Select(x => new
+            {
+                x.Id,
+                x.AssignmentId,
+                x.Student.StudentCode,
+                x.RepositoryUrl
+            })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (submission is null)
+        {
+            return Results.NotFound(new
+            {
+                message = $"Không tìm thấy bài nộp có ID {submissionId}."
+            });
+        }
+
+        var logger = loggerFactory.CreateLogger(
+            "EduSubmit.Submission.Api.SubmissionEndpoints");
+
+        var grpcRequest = new CheckSubmissionReadinessRequest
+        {
+            SubmissionId = submission.Id,
+            AssignmentId = submission.AssignmentId,
+            StudentCode = submission.StudentCode,
+            RepositoryUrl = submission.RepositoryUrl
+        };
+
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+
+            var grpcResponse = await gradingClient.CheckSubmissionReadinessAsync(
+                grpcRequest,
+                deadline: deadline,
+                cancellationToken: cancellationToken);
+
+            var response = new GradingReadinessResponse(
+                submission.Id,
+                grpcResponse.IsReady,
+                grpcResponse.Status,
+                grpcResponse.Message,
+                grpcResponse.CheckedAtUtc?.ToDateTime() ?? DateTime.UtcNow,
+                grpcResponse.PassedChecks.ToArray(),
+                grpcResponse.FailedChecks.ToArray());
+
+            return Results.Ok(response);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled
+                                      && cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation(
+                "Client cancelled grading readiness check for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation(
+                "Client cancelled grading readiness check for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
+        {
+            logger.LogError(
+                ex,
+                "gRPC deadline exceeded while checking grading readiness for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.Json(
+                new
+                {
+                    message = "Dịch vụ kiểm tra sẵn sàng chấm bài (Grading Service) phản hồi quá thời gian cho phép.",
+                    grpcStatusCode = ex.StatusCode.ToString()
+                },
+                statusCode: StatusCodes.Status504GatewayTimeout);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
+        {
+            logger.LogError(
+                ex,
+                "Grading Service is unavailable while checking grading readiness for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.Json(
+                new
+                {
+                    message = "Không thể kết nối tới dịch vụ kiểm tra sẵn sàng chấm bài (Grading Service). Vui lòng thử lại sau.",
+                    grpcStatusCode = ex.StatusCode.ToString()
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.InvalidArgument)
+        {
+            logger.LogWarning(
+                ex,
+                "Grading Service rejected invalid argument for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.BadRequest(new
+            {
+                message = string.IsNullOrWhiteSpace(ex.Status.Detail)
+                    ? "Dữ liệu gửi tới Grading Service không hợp lệ."
+                    : ex.Status.Detail,
+                grpcStatusCode = ex.StatusCode.ToString()
+            });
+        }
+        catch (RpcException ex)
+        {
+            logger.LogError(
+                ex,
+                "gRPC error ({StatusCode}) while checking grading readiness for submission {SubmissionId}.",
+                ex.StatusCode,
+                submissionId);
+
+            return Results.Json(
+                new
+                {
+                    message = "Gọi dịch vụ kiểm tra sẵn sàng chấm bài (Grading Service) thất bại.",
+                    grpcStatusCode = ex.StatusCode.ToString()
+                },
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogError(
+                ex,
+                "Transport error while calling Grading Service for submission {SubmissionId}.",
+                submissionId);
+
+            return Results.Json(
+                new
+                {
+                    message = "Không thể kết nối tới dịch vụ kiểm tra sẵn sàng chấm bài (Grading Service). Vui lòng thử lại sau."
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     private static async Task<IResult> GetStudentSubmissionsAsync(

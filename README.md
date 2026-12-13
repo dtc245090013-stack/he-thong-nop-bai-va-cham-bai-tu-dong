@@ -1,12 +1,13 @@
 # EduSubmit – Hệ thống nộp bài và chấm bài tự động
 
-Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API, SQL Server, SignalR và GraphQL (Hot Chocolate).
+Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API, SQL Server, SignalR, GraphQL (Hot Chocolate) và gRPC (Protocol Buffers).
 
 ## Tiến độ theo lộ trình môn học
 
 - **Tuần 1 – Chương 2 (RESTful API & SQL Server)**: Hoàn thành `EduSubmit.Submission.Api` với Minimal API, EF Core 10, SQL Server Docker, Migration, DbSeeder và các REST API nộp/tra cứu bài.
 - **Tuần 2 – Chương 3 (SignalR Real-time)**: Hoàn thành `EduSubmit.Notification.Service` (Hub `/hubs/submissions`, nhóm theo sinh viên, API thử nghiệm thông báo) và frontend React + TypeScript (`frontend/edusubmit-client`).
 - **Tuần 3 – Chương 4 (REST API & GraphQL)**: Tích hợp GraphQL bằng **Hot Chocolate 16.8.0** trực tiếp vào `EduSubmit.Submission.Api` tại endpoint `/graphql`, giữ nguyên toàn bộ REST API và bổ sung tài liệu so sánh REST và GraphQL ([docs/chuong-4-rest-va-graphql.md](docs/chuong-4-rest-va-graphql.md)).
+- **Tuần 4 – Chương 5 (gRPC & Protocol Buffers)**: Xây dựng dịch vụ độc lập `EduSubmit.Grading.Service` (gRPC Server trên HTTP/2 tại `http://localhost:5003`), hợp đồng dùng chung `contracts/grpc/grading/v1/grading.proto`, tích hợp gRPC Client vào `EduSubmit.Submission.Api` kèm REST bridge `GET /api/submissions/{submissionId}/grading-readiness` và tài liệu Chương 5 ([docs/chuong-5-grpc.md](docs/chuong-5-grpc.md)).
 
 ## Phạm vi hoàn thành trong Tuần 1
 
@@ -327,3 +328,107 @@ query {
 Xem phân tích chi tiết (khái niệm, bảng so sánh, ví dụ thực tế trên EduSubmit, đánh giá lựa chọn kiến trúc và kết quả kiểm thử) tại:
 
 - [Chương 4 – REST API và GraphQL trong hệ thống EduSubmit](docs/chuong-4-rest-va-graphql.md)
+
+---
+
+## 13. Tuần 4 – Chương 5: Giao tiếp giữa các dịch vụ bằng gRPC
+
+### 13.1. Mục tiêu Tuần 4
+
+- Xây dựng dịch vụ độc lập `EduSubmit.Grading.Service` đóng vai trò **gRPC Server** trên HTTP/2.
+- Định nghĩa hợp đồng dùng chung bằng **Protocol Buffers** (`.proto`) để tự động sinh mã Server và Client, đảm bảo đồng bộ hai phía.
+- Tích hợp **gRPC Client** vào `EduSubmit.Submission.Api` bằng Dependency Injection (`Grpc.Net.ClientFactory`) và cung cấp REST bridge endpoint để kiểm tra mức độ sẵn sàng chấm bài của một bài nộp thật trong SQL Server.
+- Xử lý đầy đủ lỗi validation, không tìm thấy bài nộp, hủy yêu cầu (`CancellationToken`), quá thời hạn (deadline 5 giây) và trường hợp Grading Service tạm dừng (`503 Service Unavailable`) mà không làm hỏng các tính năng Tuần 1–3.
+
+### 13.2. Kiến trúc và Thành phần gRPC
+
+- **Hợp đồng Protocol Buffers dùng chung**: `contracts/grpc/grading/v1/grading.proto`
+  - Package: `edusubmit.grading.v1`
+  - C# Namespace: `EduSubmit.Grading.Contracts`
+  - Service: `GradingReadiness`
+  - Unary RPC: `CheckSubmissionReadiness(CheckSubmissionReadinessRequest) returns (CheckSubmissionReadinessResponse)`
+- **gRPC Server (`src/EduSubmit.Grading.Service`)**:
+  - Sử dụng `Grpc.AspNetCore` `2.85.0`, sinh mã phía Server (`GrpcServices="Server"`).
+  - Địa chỉ phát triển local: `http://localhost:5003` (cấu hình Kestrel **HTTP/2-only** cleartext `h2c` chỉ dành cho local dev; production cần HTTPS/TLS).
+  - Không phụ thuộc trực tiếp vào `EduSubmit.Submission.Api` và không kết nối SQL Server.
+  - Chỉ kiểm tra 5 điều kiện sẵn sàng (`submission_id > 0`, `assignment_id > 0`, `student_code` hợp lệ, `repository_url` là URL tuyệt đối hợp lệ, sử dụng HTTPS với host DNS hợp lệ cho mọi Git provider); **chưa chấm điểm mã nguồn** và **không thay đổi dữ liệu trong database**.
+- **gRPC Client & REST Bridge (`src/EduSubmit.Submission.Api`)**:
+  - Sử dụng `Grpc.Net.ClientFactory` `2.85.0`, `Google.Protobuf` `3.37.0`, `Grpc.Tools` `2.86.0`, sinh mã phía Client (`GrpcServices="Client"`).
+  - Cấu hình địa chỉ Grading Service qua `Grpc:GradingServiceUrl` (biến môi trường `Grpc__GradingServiceUrl`, mặc định Development là `http://localhost:5003`).
+  - Endpoint REST mới: `GET /api/submissions/{submissionId}/grading-readiness`
+    - `200 OK`: trả JSON kết quả kiểm tra (`isReady`, `status` = `READY` hoặc `NOT_READY`, `message`, `checkedAtUtc`, `passedChecks`, `failedChecks`).
+    - `400 Bad Request`: `submissionId <= 0`.
+    - `404 Not Found`: không tồn tại bài nộp (không gọi gRPC).
+    - `503 Service Unavailable`: không kết nối được Grading Service.
+    - `504 Gateway Timeout`: quá thời hạn RPC (5 giây).
+
+### 13.3. Hướng dẫn chạy các dịch vụ
+
+Mở các cửa sổ PowerShell riêng tại thư mục gốc `D:\Projects\EduSubmit`:
+
+1. **Terminal 1 – Khởi động SQL Server:**
+
+   ```powershell
+   docker compose up -d sqlserver
+   docker compose ps
+   Test-NetConnection -ComputerName localhost -Port 1433
+   ```
+
+2. **Terminal 2 – Chạy Grading gRPC Service (`http://localhost:5003`):**
+
+   ```powershell
+   dotnet run --project .\src\EduSubmit.Grading.Service\EduSubmit.Grading.Service.csproj
+   ```
+
+3. **Terminal 3 – Chạy Submission API (`http://localhost:5001`):**
+
+   ```powershell
+   $env:ConnectionStrings__EduSubmit = "Server=localhost,1433;Database=EduSubmitDb;User Id=sa;Password=THAY_BANG_MAT_KHAU_TRONG_FILE_ENV;TrustServerCertificate=True;Encrypt=False"
+   $env:Grpc__GradingServiceUrl = "http://localhost:5003"
+   dotnet run --project .\src\EduSubmit.Submission.Api\EduSubmit.Submission.Api.csproj
+   ```
+
+4. *(Tùy chọn cho kiểm thử hồi quy Tuần 2)* **Chạy Notification Service (`http://localhost:5002`):**
+
+   ```powershell
+   dotnet run --project .\src\EduSubmit.Notification.Service\EduSubmit.Notification.Service.csproj --urls http://localhost:5002
+   ```
+
+### 13.4. Hướng dẫn kiểm thử Tuần 4
+
+Tại **Terminal 4** (thư mục gốc `D:\Projects\EduSubmit`):
+
+- **Chạy unit test của Grading Service (`tests/EduSubmit.Grading.Service.Tests`):**
+
+  ```powershell
+  dotnet test .\EduSubmit.sln
+  ```
+
+- **Chạy kiểm thử gRPC thực tế qua REST bridge (Tests A, A2, B, C, D, F):**
+
+  ```powershell
+  pwsh -NoProfile -File .\tests\GrpcSmokeTest.ps1
+  ```
+
+- **Kiểm thử xử lý lỗi khi Grading Service dừng (Test E):**
+  Dừng Terminal 2 (`Ctrl+C`), sau đó chạy:
+
+  ```powershell
+  pwsh -NoProfile -File .\tests\GrpcSmokeTest.ps1 -ExpectGradingUnavailable -SubmissionId 1
+  ```
+
+  Sau đó khởi động lại Terminal 2 và gọi lại `GET http://localhost:5001/api/submissions/1/grading-readiness` để xác nhận kết nối tự phục hồi.
+
+- **Chạy kiểm thử hồi quy REST + GraphQL (Tuần 1 & Tuần 3):**
+
+  ```powershell
+  pwsh -NoProfile -File .\tests\GraphQLSmokeTest.ps1
+  ```
+
+- Hoặc mở `tests/grpc-requests.http` trong VS Code (REST Client) để gửi từng request thủ công.
+
+### 13.5. Tài liệu Chương 5 – gRPC
+
+Xem tài liệu giải thích lý thuyết, mã nguồn, bảng so sánh REST vs gRPC và ví dụ kiểm thử thực tế tại:
+
+- [Chương 5 – Giao tiếp giữa các dịch vụ bằng gRPC trong hệ thống EduSubmit](docs/chuong-5-grpc.md)
