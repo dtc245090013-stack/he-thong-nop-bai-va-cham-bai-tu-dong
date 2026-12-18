@@ -1,7 +1,9 @@
 
 using EduSubmit.Grading.Contracts;
+using EduSubmit.Messaging.Contracts;
 using EduSubmit.Submission.Api.Contracts;
 using EduSubmit.Submission.Api.Data;
+using EduSubmit.Submission.Api.Messaging;
 using EduSubmit.Submission.Api.Models;
 using Grpc.Core;
 using Microsoft.EntityFrameworkCore;
@@ -48,7 +50,9 @@ public static class SubmissionEndpoints
     private static async Task<IResult> CreateSubmissionAsync(
         int assignmentId,
         CreateSubmissionRequest request,
+        HttpContext httpContext,
         AppDbContext db,
+        OutboxSignal outboxSignal,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -87,6 +91,9 @@ public static class SubmissionEndpoints
             });
         }
 
+        var submittedAtUtc = DateTimeOffset.UtcNow;
+        var correlationId = ResolveCorrelationId(httpContext);
+
         var submission = new SubmissionEntity
         {
             AssignmentId = assignment.Id,
@@ -94,21 +101,60 @@ public static class SubmissionEndpoints
             StudentId = student.Id,
             Student = student,
             RepositoryUrl = request.RepositoryUrl!.Trim(),
-            SubmittedAt = DateTimeOffset.UtcNow,
+            SubmittedAt = submittedAtUtc,
             Status = SubmissionStatus.Submitted
         };
 
-        db.Submissions.Add(submission);
+        var messageId = Guid.NewGuid();
 
+        // Lưu Submission và OutboxMessage trong cùng một SQL Server transaction
+        // để tránh lỗi dual-write (bài nộp đã lưu nhưng mất message khi RabbitMQ gián đoạn).
+        await using var transaction = await db.Database
+            .BeginTransactionAsync(cancellationToken);
+
+        db.Submissions.Add(submission);
         await db.SaveChangesAsync(cancellationToken);
+
+        var gradingRequested = new SubmissionGradingRequested
+        {
+            MessageId = messageId,
+            CorrelationId = correlationId,
+            SubmissionId = submission.Id,
+            AssignmentId = assignment.Id,
+            StudentCode = student.StudentCode,
+            RepositoryUrl = submission.RepositoryUrl,
+            OccurredAtUtc = submittedAtUtc,
+            SchemaVersion = SubmissionGradingRequested.CurrentSchemaVersion
+        };
+
+        var outboxMessage = new OutboxMessage
+        {
+            MessageId = gradingRequested.MessageId,
+            MessageType = SubmissionGradingRequested.MessageTypeName,
+            Payload = gradingRequested.ToJson(),
+            OccurredAtUtc = gradingRequested.OccurredAtUtc,
+            CorrelationId = gradingRequested.CorrelationId
+        };
+
+        db.OutboxMessages.Add(outboxMessage);
+        await db.SaveChangesAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+
+        // Đánh thức OutboxPublisherBackgroundService xử lý bất đồng bộ (HTTP response không phải chờ Worker).
+        outboxSignal.NotifyNewMessage();
+
+        httpContext.Response.Headers["X-Correlation-Id"] = correlationId;
 
         loggerFactory.CreateLogger(
                 "EduSubmit.Submission.Api.SubmissionEndpoints")
             .LogInformation(
-                "Created submission {SubmissionId} for assignment {AssignmentId} by student {StudentCode}",
+                "Created submission {SubmissionId} for assignment {AssignmentId} by student {StudentCode} and queued OutboxMessage {MessageId} (CorrelationId={CorrelationId}).",
                 submission.Id,
                 assignment.Id,
-                student.StudentCode);
+                student.StudentCode,
+                messageId,
+                correlationId);
 
         var response = ToResponse(
             submission,
@@ -118,6 +164,20 @@ public static class SubmissionEndpoints
         return Results.Created(
             $"/api/submissions/{submission.Id}",
             response);
+    }
+
+    private static string ResolveCorrelationId(HttpContext httpContext)
+    {
+        if (httpContext.Request.Headers.TryGetValue("X-Correlation-Id", out var headerValues))
+        {
+            var candidate = headerValues.ToString().Trim();
+            if (!string.IsNullOrEmpty(candidate))
+            {
+                return candidate.Length <= 100 ? candidate : candidate[..100];
+            }
+        }
+
+        return Guid.NewGuid().ToString("N");
     }
 
     private static async Task<IResult> GetSubmissionAsync(

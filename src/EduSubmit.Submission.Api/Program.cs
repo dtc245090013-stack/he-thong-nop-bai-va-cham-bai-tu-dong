@@ -2,6 +2,7 @@ using EduSubmit.Grading.Contracts;
 using EduSubmit.Submission.Api.Data;
 using EduSubmit.Submission.Api.Endpoints;
 using EduSubmit.Submission.Api.GraphQL;
+using EduSubmit.Submission.Api.Messaging;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -70,6 +71,15 @@ builder.Services
         KeepAlivePingDelay = TimeSpan.FromSeconds(60),
         KeepAlivePingTimeout = TimeSpan.FromSeconds(30)
     });
+
+// Đăng ký cấu hình RabbitMQ Producer và Transactional Outbox BackgroundService.
+// Submission API vẫn khởi động bình thường ngay cả khi RabbitMQ tạm thời chưa sẵn sàng;
+// OutboxPublisherBackgroundService sẽ tự động thử lại theo exponential backoff.
+builder.Services.Configure<RabbitMqOptions>(
+    builder.Configuration.GetSection(RabbitMqOptions.SectionName));
+builder.Services.AddSingleton<OutboxSignal>();
+builder.Services.AddSingleton<IRabbitMqPublisher, RabbitMqPublisher>();
+builder.Services.AddHostedService<OutboxPublisherBackgroundService>();
 
 // Xây dựng ứng dụng.
 var app = builder.Build();

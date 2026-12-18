@@ -11,6 +11,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options)
     public DbSet<Student> Students => Set<Student>();
     public DbSet<Assignment> Assignments => Set<Assignment>();
     public DbSet<SubmissionEntity> Submissions => Set<SubmissionEntity>();
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -59,6 +60,22 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options)
 
             entity.HasIndex(x => new { x.StudentId, x.SubmittedAt });
             entity.HasIndex(x => new { x.AssignmentId, x.StudentId });
+        });
+
+        modelBuilder.Entity<OutboxMessage>(entity =>
+        {
+            entity.ToTable("OutboxMessages");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.MessageId).IsRequired();
+            entity.Property(x => x.MessageType).HasMaxLength(200).IsRequired();
+            entity.Property(x => x.Payload).IsRequired();
+            entity.Property(x => x.OccurredAtUtc).IsRequired();
+            entity.Property(x => x.AttemptCount).HasDefaultValue(0).IsRequired();
+            entity.Property(x => x.LastError).HasMaxLength(2000);
+            entity.Property(x => x.CorrelationId).HasMaxLength(100).IsRequired();
+
+            entity.HasIndex(x => x.MessageId).IsUnique();
+            entity.HasIndex(x => new { x.PublishedAtUtc, x.NextAttemptAtUtc, x.Id });
         });
     }
 }

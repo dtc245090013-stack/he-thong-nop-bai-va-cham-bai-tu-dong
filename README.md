@@ -1,6 +1,6 @@
 # EduSubmit – Hệ thống nộp bài và chấm bài tự động
 
-Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API, SQL Server, SignalR, GraphQL (Hot Chocolate) và gRPC (Protocol Buffers).
+Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 10, ASP.NET Core Minimal API, SQL Server, SignalR, GraphQL (Hot Chocolate), gRPC (Protocol Buffers) và RabbitMQ (.NET Worker Service).
 
 ## Tiến độ theo lộ trình môn học
 
@@ -8,6 +8,7 @@ Hệ thống nộp bài và chấm bài tự động – nền tảng C# / .NET 
 - **Tuần 2 – Chương 3 (SignalR Real-time)**: Hoàn thành `EduSubmit.Notification.Service` (Hub `/hubs/submissions`, nhóm theo sinh viên, API thử nghiệm thông báo) và frontend React + TypeScript (`frontend/edusubmit-client`).
 - **Tuần 3 – Chương 4 (REST API & GraphQL)**: Tích hợp GraphQL bằng **Hot Chocolate 16.8.0** trực tiếp vào `EduSubmit.Submission.Api` tại endpoint `/graphql`, giữ nguyên toàn bộ REST API và bổ sung tài liệu so sánh REST và GraphQL ([docs/chuong-4-rest-va-graphql.md](docs/chuong-4-rest-va-graphql.md)).
 - **Tuần 4 – Chương 5 (gRPC & Protocol Buffers)**: Xây dựng dịch vụ độc lập `EduSubmit.Grading.Service` (gRPC Server trên HTTP/2 tại `http://localhost:5003`), hợp đồng dùng chung `contracts/grpc/grading/v1/grading.proto`, tích hợp gRPC Client vào `EduSubmit.Submission.Api` kèm REST bridge `GET /api/submissions/{submissionId}/grading-readiness` và tài liệu Chương 5 ([docs/chuong-5-grpc.md](docs/chuong-5-grpc.md)).
+- **Tuần 5 – Chương 6 (RabbitMQ & Xử lý tác vụ nền)**: Tích hợp **RabbitMQ** (`RabbitMQ.Client 7.3.1`), **Transactional Outbox** (`OutboxMessages`), **Work Queue + Retry TTL + DLQ** và dịch vụ nền độc lập `EduSubmit.Grading.Worker` gọi lại gRPC `GradingReadiness.CheckSubmissionReadiness`, kèm bộ test và tài liệu Chương 6 ([docs/chuong-6-rabbitmq.md](docs/chuong-6-rabbitmq.md)).
 
 ## Phạm vi hoàn thành trong Tuần 1
 
@@ -432,3 +433,126 @@ Tại **Terminal 4** (thư mục gốc `D:\Projects\EduSubmit`):
 Xem tài liệu giải thích lý thuyết, mã nguồn, bảng so sánh REST vs gRPC và ví dụ kiểm thử thực tế tại:
 
 - [Chương 5 – Giao tiếp giữa các dịch vụ bằng gRPC trong hệ thống EduSubmit](docs/chuong-5-grpc.md)
+
+---
+
+## 14. Tuần 5 – Chương 6: RabbitMQ và xử lý tác vụ nền
+
+### 14.1. Mục tiêu Tuần 5
+
+- Tích hợp **RabbitMQ** (`RabbitMQ.Client 7.3.1`) theo mô hình **Work Queue** (Point-to-Point) để xử lý bất đồng bộ yêu cầu kiểm tra bài nộp ngay sau khi sinh viên nộp bài.
+- Triển khai **Transactional Outbox** trong `EduSubmit.Submission.Api` (bảng `OutboxMessages` qua migration `AddOutboxMessages`) để không bị mất thông điệp khi RabbitMQ tạm thời gián đoạn.
+- Xây dựng dịch vụ chạy nền độc lập `src/EduSubmit.Grading.Worker` (.NET 10 Worker Service) tiêu thụ hàng đợi với **Manual ACK**, **Prefetch = 1**, **Durable Queue**, **Persistent Message**, **Publisher Confirms**, **Retry có giới hạn (tối đa 3 lần)** và **Dead Letter Queue (DLQ)**.
+- Tái sử dụng trực tiếp gRPC `GradingReadiness.CheckSubmissionReadiness` của Tuần 4 (qua hợp đồng dùng chung `contracts/grpc/grading/v1/grading.proto`) mà không tạo điểm số giả hay thay đổi dữ liệu bài nộp trong SQL Server.
+
+### 14.2. Kiến trúc và các thành phần RabbitMQ
+
+- **Hợp đồng thông điệp dùng chung**: `contracts/messaging/EduSubmit.Messaging.Contracts.csproj`
+  - `SubmissionGradingRequested` (`MessageId`, `CorrelationId`, `SubmissionId`, `AssignmentId`, `StudentCode`, `RepositoryUrl`, `OccurredAtUtc`, `SchemaVersion = "1.0"`).
+- **Producer & Transactional Outbox (`src/EduSubmit.Submission.Api`)**:
+  - Endpoint nộp bài: `POST /api/assignments/{assignmentId}/submissions` (giữ nguyên HTTP `201 Created` và JSON response cũ, bổ sung header `X-Correlation-Id`).
+  - Lưu `Submission` và `OutboxMessage` trong **cùng một SQL Server transaction**, trả HTTP `201` ngay không chờ Worker.
+  - `OutboxPublisherBackgroundService` đọc bản ghi chưa publish và gửi sang RabbitMQ bằng `RabbitMqPublisher` (bật **Publisher Confirms**, **Persistent Message**); nếu broker gián đoạn sẽ giữ lại trong Outbox và thử lại theo **exponential backoff** (`2s → 4s → 8s → 16s → 32s → 60s`).
+- **Topology Work Queue, Retry và DLQ (vhost `/`)**:
+  - Exchange chính: `edusubmit.grading.direct` → Queue chính: `edusubmit.grading.requests` (`durable: true`, gắn DLX).
+  - Exchange retry: `edusubmit.grading.retry.direct` → Retry Queue: `edusubmit.grading.requests.retry` (`durable: true`, `x-message-ttl: 3000 ms`, hết hạn tự quay lại queue chính).
+  - Dead Letter Exchange: `edusubmit.grading.dlx` → Dead Letter Queue: `edusubmit.grading.requests.dlq` (`durable: true`).
+- **Consumer & Background Worker (`src/EduSubmit.Grading.Worker`)**:
+  - Chạy độc lập, không phụ thuộc `EduSubmit.Submission.Api`, không kết nối SQL Server.
+  - `AsyncEventingBasicConsumer` (`autoAck: false`, `prefetchCount: 1`, sao chép `ea.Body.ToArray()` an toàn bộ nhớ).
+  - Gọi gRPC `GradingReadiness.CheckSubmissionReadiness` tới `Grpc:GradingServiceUrl` (mặc định local Development: `http://localhost:5003`):
+    - `READY` hoặc `NOT_READY` → **Manual ACK** (không retry kết quả nghiệp vụ `NOT_READY`).
+    - Lỗi gRPC tạm thời (`Unavailable`, `DeadlineExceeded`) → publish sang `edusubmit.grading.requests.retry` (tối đa 3 lần, chỉ ACK bản gốc sau khi Publisher Confirm thành công); vượt quá 3 lần → `BasicNackAsync(requeue: false)` sang `edusubmit.grading.requests.dlq`.
+    - Payload JSON hỏng / thiếu trường bắt buộc → `BasicNackAsync(requeue: false)` chuyển thẳng sang `edusubmit.grading.requests.dlq`.
+- **Cấu hình RabbitMQ bằng biến môi trường**:
+  - `RabbitMQ__HostName` (mặc định `localhost`), `RabbitMQ__Port` (mặc định `5672`), `RabbitMQ__VirtualHost` (mặc định `/`), `RabbitMQ__UserName`, `RabbitMQ__Password`.
+  - Không lưu mật khẩu trong `appsettings.json` hoặc Git; ngoài môi trường `localhost` Development bắt buộc truyền `RabbitMQ__UserName` và `RabbitMQ__Password`.
+
+### 14.3. Hướng dẫn chạy các dịch vụ Tuần 5
+
+Mở các cửa sổ PowerShell riêng tại thư mục gốc `D:\Projects\EduSubmit`:
+
+1. **Terminal 1 – Khởi động SQL Server và xác nhận RabbitMQ đang chạy:**
+
+   ```powershell
+   docker compose up -d sqlserver
+   Test-NetConnection -ComputerName localhost -Port 1433
+   Get-Service RabbitMQ
+   Test-NetConnection -ComputerName localhost -Port 5672
+   ```
+
+2. **Terminal 2 – Chạy Grading gRPC Service (`http://localhost:5003`):**
+
+   ```powershell
+   dotnet run --project .\src\EduSubmit.Grading.Service\EduSubmit.Grading.Service.csproj
+   ```
+
+3. **Terminal 3 – Chạy Submission API (`http://localhost:5001`):**
+
+   ```powershell
+   $env:ConnectionStrings__EduSubmit = "Server=localhost,1433;Database=EduSubmitDb;User Id=sa;Password=THAY_BANG_MAT_KHAU_TRONG_FILE_ENV;TrustServerCertificate=True;Encrypt=False"
+   $env:Grpc__GradingServiceUrl = "http://localhost:5003"
+   dotnet run --project .\src\EduSubmit.Submission.Api\EduSubmit.Submission.Api.csproj
+   ```
+
+4. **Terminal 4 – Chạy Grading Worker Service:**
+
+   ```powershell
+   $env:DOTNET_ENVIRONMENT = "Development"
+   $env:Grpc__GradingServiceUrl = "http://localhost:5003"
+   dotnet run --project .\src\EduSubmit.Grading.Worker\EduSubmit.Grading.Worker.csproj
+   ```
+
+5. *(Tùy chọn cho kiểm thử hồi quy Tuần 2)* **Terminal 5 – Chạy Notification Service (`http://localhost:5002`):**
+
+   ```powershell
+   dotnet run --project .\src\EduSubmit.Notification.Service\EduSubmit.Notification.Service.csproj --urls http://localhost:5002
+   ```
+
+### 14.4. Kiểm thử và theo dõi RabbitMQ Management UI
+
+Tại một cửa sổ PowerShell khác ở `D:\Projects\EduSubmit`:
+
+- **Chạy toàn bộ unit test (43 tests: Grading Service + Grading Worker/Contracts/Outbox):**
+
+  ```powershell
+  dotnet test .\EduSubmit.sln
+  ```
+
+- **Chạy kiểm thử end-to-end RabbitMQ (Tests A, B, C1, C2, G):**
+
+  ```powershell
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1
+  ```
+
+- **Kiểm thử dừng Worker (Test D), dừng Grading Service (Test E) và mô phỏng mất kết nối Broker (Test F):**
+
+  ```powershell
+  # Test D (sau khi dừng Terminal 4 / sau khi khởi động lại Terminal 4)
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1 -Mode WorkerPaused
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1 -Mode WorkerResumed
+
+  # Test E (sau khi dừng Terminal 2 -> kiểm tra 3 lần retry qua TTL -> DLQ)
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1 -Mode GradingDown
+
+  # Test F (chạy Terminal 3 với $env:RabbitMQ__Port = "5699", sau đó trả về "5672")
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1 -Mode BrokerDown -CorrelationId "test-f-outbox-verify"
+  pwsh -NoProfile -File .\tests\RabbitMqSmokeTest.ps1 -Mode BrokerRecovered -CorrelationId "test-f-outbox-verify"
+  ```
+
+- **Chạy kiểm thử hồi quy Tuần 1–4:**
+
+  ```powershell
+  pwsh -NoProfile -File .\tests\GrpcSmokeTest.ps1
+  pwsh -NoProfile -File .\tests\GraphQLSmokeTest.ps1
+  ```
+
+- **Theo dõi hàng đợi trên RabbitMQ Management UI**:
+  - Mở trình duyệt tại `http://localhost:15672` (đăng nhập bằng tài khoản quản trị RabbitMQ cục bộ trên máy của bạn; không ghi thông tin đăng nhập trong tài liệu).
+  - Trong tab **Queues and Streams**, theo dõi các cột `Ready`, `Unacked`, `Total`, `Consumers` cho 3 queue: `edusubmit.grading.requests`, `edusubmit.grading.requests.retry` và `edusubmit.grading.requests.dlq`.
+
+### 14.5. Tài liệu Chương 6 – RabbitMQ và Xử lý tác vụ nền
+
+Xem phân tích chi tiết lý thuyết, mã nguồn, Transactional Outbox, Retry/DLQ và hướng dẫn kiểm thử tại:
+
+- [Chương 6 – RabbitMQ và Xử lý tác vụ nền trong hệ thống EduSubmit](docs/chuong-6-rabbitmq.md)
